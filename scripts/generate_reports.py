@@ -3,9 +3,9 @@ import os
 import pandas as pd
 
 # นำเข้าฟังก์ชันจัดการโฟลเดอร์และตั้งชื่อไฟล์ตามมาตรฐานใหม่
-from file_organizer import get_formatted_filename, get_target_dir
+from file_organizer import get_base_dir, get_formatted_filename, get_target_dir
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = get_base_dir()
 PROCESSED_DIR = os.path.join(BASE_DIR, "data", "processed")
 REPORTS_DIR = os.path.join(BASE_DIR, "data", "reports")
 

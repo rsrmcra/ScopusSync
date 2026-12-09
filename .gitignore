@@ -4,3 +4,7 @@ dist/
 config/settings.json
 sync_state.json
 __pycache__/
+**/__pycache__/
+*.pyc
+data/
+logs/

@@ -10,7 +10,7 @@ sys.path.append(os.path.dirname(__file__))
 from generate_reports import generate_advanced_annual_report
 from map_quartile import apply_quartile_mapping, fetch_journal_metrics_from_supabase
 from scopus_fetch import main as run_scopus_sync
-from file_organizer import get_target_dir, get_formatted_filename, explode_authors_data
+from file_organizer import get_base_dir, get_target_dir, get_formatted_filename, explode_authors_data
 
 
 def run_full_pipeline(log_callback=print):
@@ -28,7 +28,7 @@ def run_full_pipeline(log_callback=print):
         log_callback("INFO: ========================================")
         log_callback("INFO: Step 2: Applying Journal Metrics Mapping from Supabase...")
         
-        data_dir = os.path.join(os.path.dirname(__file__), "..", "data")
+        data_dir = os.path.join(get_base_dir(), "data")
         raw_dir = os.path.join(data_dir, "yearly_raw")
         
         if os.path.exists(raw_dir):
