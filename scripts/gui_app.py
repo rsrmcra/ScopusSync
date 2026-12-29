@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox, scrolledtext
+from tkinter import scrolledtext
 import requests
 import ttkbootstrap as ttk
 from ttkbootstrap.constants import *
@@ -42,13 +42,17 @@ class ScopusSyncApp(ttk.Window):
     # --- ระบบตรวจสอบและอัปเดตอัตโนมัติเมื่อเปิดโปรแกรม ---
     self.check_and_auto_update()
 
+  def _set_status(self, text, bootstyle):
+    """อัปเดตข้อความสถานะบน UI thread อย่างปลอดภัย"""
+    self.after(0, lambda: self.status_label.config(text=text, bootstyle=bootstyle))
+
   def check_and_auto_update(self):
     """ฟังก์ชันเช็คอัปเดตจาก GitHub Releases และสั่งรัน updater.exe หากมีเวอร์ชันใหม่"""
 
     def _run_update():
       try:
         repo_url = (
-            "https://api.github.com/repos/rsnmcra/ScopusSync/releases/latest"
+            "https://api.github.com/repos/rsrmcra/ScopusSync/releases/latest"
         )
         response = requests.get(repo_url, timeout=3)
         if response.status_code == 200:
@@ -82,7 +86,7 @@ class ScopusSyncApp(ttk.Window):
                     " automatically..."
                 )
                 subprocess.Popen([updater_path, current_exe, download_url])
-                sys.exit()
+                self.after(0, self.destroy)
       except Exception:
         pass  # ข้ามหากไม่มีอินเทอร์เน็ตหรือติดปัญหาการเชื่อมต่อ
 
@@ -296,18 +300,16 @@ class ScopusSyncApp(ttk.Window):
     try:
       result_text = search_papers(keyword)
       self.write_log(result_text)
-      self.status_label.config(
-          text=f"Status: Search completed for '{keyword}'.",
-          bootstyle="success",
+      self._set_status(
+          f"Status: Search completed for '{keyword}'.",
+          "success",
       )
     except Exception as e:
       self.write_log(f"ERROR: Exception during search: {e}")
-      self.status_label.config(
-          text="Status: Error occurred during search.", bootstyle="danger"
-      )
+      self._set_status("Status: Error occurred during search.", "danger")
     finally:
       self.is_running = False
-      self._set_controls_state(tk.NORMAL)
+      self.after(0, lambda: self._set_controls_state(tk.NORMAL))
 
   def start_pipeline_thread(self):
     if self.is_running:
@@ -324,23 +326,21 @@ class ScopusSyncApp(ttk.Window):
     try:
       success = run_full_pipeline(log_callback=self.write_log)
       if success:
-        self.status_label.config(
-            text="Status: Synchronization completed successfully.",
-            bootstyle="success",
+        self._set_status(
+            "Status: Synchronization completed successfully.",
+            "success",
         )
       else:
-        self.status_label.config(
-            text="Status: Synchronization failed. Check logs.",
-            bootstyle="danger",
+        self._set_status(
+            "Status: Synchronization failed. Check logs.",
+            "danger",
         )
     except Exception as e:
       self.write_log(f"ERROR: Exception during pipeline execution: {e}")
-      self.status_label.config(
-          text="Status: Error encountered.", bootstyle="danger"
-      )
+      self._set_status("Status: Error encountered.", "danger")
     finally:
       self.is_running = False
-      self._set_controls_state(tk.NORMAL)
+      self.after(0, lambda: self._set_controls_state(tk.NORMAL))
 
   def start_metrics_sync_thread(self):
     if self.is_running:
@@ -357,24 +357,24 @@ class ScopusSyncApp(ttk.Window):
     try:
       success = download_and_sync_metrics(log_callback=self.write_log)
       if success:
-        self.status_label.config(
-            text="Status: Journal metrics updated successfully.",
-            bootstyle="success",
+        self._set_status(
+            "Status: Journal metrics updated successfully.",
+            "success",
         )
       else:
-        self.status_label.config(
-            text="Status: Metrics update failed. Check logs.",
-            bootstyle="danger",
+        self._set_status(
+            "Status: Metrics update failed. Check logs.",
+            "danger",
         )
     except Exception as e:
       self.write_log(f"ERROR: Exception during metrics sync: {e}")
-      self.status_label.config(
-          text="Status: Error encountered during metrics sync.",
-          bootstyle="danger",
+      self._set_status(
+          "Status: Error encountered during metrics sync.",
+          "danger",
       )
     finally:
       self.is_running = False
-      self._set_controls_state(tk.NORMAL)
+      self.after(0, lambda: self._set_controls_state(tk.NORMAL))
 
 
 if __name__ == "__main__":

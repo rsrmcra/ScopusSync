@@ -57,6 +57,17 @@ def clean_issn(value):
   return ""
 
 
+def clean_source_id(value):
+  if pd.isna(value):
+    return ""
+  text = str(value).replace("SCOPUS_ID:", "").strip()
+  if not text or text.lower() == "nan":
+    return ""
+  if text.endswith(".0"):
+    text = text[:-2]
+  return text
+
+
 def percentile_to_quartile(p):
   try:
     val = float(p)
@@ -108,7 +119,6 @@ def parse_scopus_entry(entry):
       break
 
   if not publisher:
-    # ค้นหาแบบกวาดหาทั่วก้อน JSON หากหาไม่เจอตามคีย์หลัก
     pub_candidates = find_values_by_keys(
         entry, ["publisher", "prism:publisher"]
     )
@@ -134,11 +144,10 @@ def parse_scopus_entry(entry):
     if f_val > 0:
       percentile = max(percentile, f_val)
 
-  # 3. แกะชื่อ Subject Area ให้เป็นข้อความอ่านง่าย (ดึงค่าจากคีย์ '$' หรือ string ตรงๆ)
+  # 3. แกะชื่อ Subject Area ให้เป็นข้อความอ่านง่าย
   def extract_subjects(obj):
     subjects = []
     if isinstance(obj, dict):
-      # โครงสร้างของ Scopus มักเก็บชื่อจริงไว้ในคีย์ '$'
       if "$" in obj and isinstance(obj["$"], str):
         subjects.append(obj["$"].strip())
       for k, v in obj.items():
@@ -154,9 +163,7 @@ def parse_scopus_entry(entry):
 
   raw_subjects = extract_subjects(entry)
   for s in raw_subjects:
-    if (
-        s and s not in subject_areas and len(s) < 100
-    ):  # กรองเฉพาะข้อความสั้นที่เป็นชื่อสาขา
+    if s and s not in subject_areas and len(s) < 100:
       subject_areas.append(s)
 
   # 4. ค้นหา Rank
@@ -168,9 +175,161 @@ def parse_scopus_entry(entry):
   return publisher, citescore_val, percentile, subject_areas, ranks_list
 
 
-def download_and_sync_metrics(source_url=None, log_callback=print):
-  """ดึงข้อมูลเมตริกวารสารและซิงค์ตรงเข้า Supabase โดยไม่ใช้ไฟล์ Excel ปลายทาง"""
+def _extract_issns_from_files(files, log_callback=print):
+  file_issns = set()
+  valid_files = [
+      str(p)
+      for p in files
+      if p and os.path.exists(p) and str(p).endswith(".xlsx") and not os.path.basename(p).startswith("~$")
+  ]
+  for path in valid_files:
+    try:
+      df_pub = pd.read_excel(path)
+      df_pub.columns = [str(col).strip() for col in df_pub.columns]
+      issn_col = None
+      for col in df_pub.columns:
+        if col.lower() in ["issn", "prism:issn", "issn_clean"]:
+          issn_col = col
+          break
+      if not issn_col:
+        continue
+      for val in df_pub[issn_col].dropna():
+        raw_str = str(val).strip()
+        for comma_part in raw_str.split(","):
+          for space_part in comma_part.split():
+            cleaned = clean_issn(space_part)
+            if cleaned:
+              file_issns.add(cleaned)
+    except Exception as e:
+      log_callback(f"DEBUG: Failed to read ISSNs from {path}: {e}")
+  return file_issns, valid_files
+
+
+def fetch_metrics_map(supabase_url=None, supabase_key=None, log_callback=print):
+  """ดึงข้อมูล journal_metrics ล่าสุดจาก Supabase เป็น dict keyed ด้วย ISSN_clean และ Source ID"""
+  if not supabase_url or not supabase_key:
+    config = load_config()
+    supabase_url = config.get("supabase_url")
+    supabase_key = config.get("supabase_key")
+
+  metrics_map = {"by_issn": {}, "by_source_id": {}}
+  if not supabase_url or not supabase_key:
+    log_callback("WARNING: Missing Supabase credentials for fetch_metrics_map.")
+    return metrics_map
+
+  try:
+    supabase = create_client(supabase_url, supabase_key)
+    response = supabase.table("journal_metrics").select("*").execute()
+    rows = response.data or []
+
+    # เรียงให้ Metric Year ล่าสุดอยู่ท้ายสุดเพื่อทับค่าเก่าได้อย่างถูกต้อง
+    rows.sort(key=lambda r: int(r.get("Metric Year") or 0))
+
+    for row in rows:
+      issn_clean = clean_issn(row.get("ISSN_clean") or row.get("ISSN"))
+      source_id = clean_source_id(row.get("Source ID"))
+      if issn_clean:
+        metrics_map["by_issn"][issn_clean] = row
+      if source_id:
+        metrics_map["by_source_id"][source_id] = row
+
+    log_callback(
+        f"INFO: Loaded metrics lookup map ({len(metrics_map['by_issn'])} ISSNs,"
+        f" {len(metrics_map['by_source_id'])} Source IDs)."
+    )
+  except Exception as e:
+    log_callback(f"WARNING: Could not fetch metrics map from Supabase: {e}")
+
+  return metrics_map
+
+
+def enrich_publications_with_metrics(df, metrics_map=None, log_callback=print):
+  """เติมค่า CiteScore, CiteScore Percentile และ Scopus Quartile ลงใน DataFrame ผลงาน"""
+  if df is None or df.empty:
+    return df
+
+  if metrics_map is None:
+    metrics_map = fetch_metrics_map(log_callback=log_callback)
+
+  by_issn = metrics_map.get("by_issn", {})
+  by_source_id = metrics_map.get("by_source_id", {})
+
+  enriched = df.copy()
+  enriched.columns = [str(c).strip() for c in enriched.columns]
+
+  issn_col = next(
+      (c for c in enriched.columns if c.lower() in ["issn", "prism:issn", "issn_clean"]),
+      None,
+  )
+  source_id_col = next(
+      (c for c in enriched.columns if c.lower() in ["source id", "source_id", "scopus_id"]),
+      None,
+  )
+
+  target_cols = [
+      "CiteScore",
+      "CiteScore Percentile",
+      "Scopus Quartile",
+      "Publisher",
+      "Subject Area",
+  ]
+  for col in target_cols:
+    if col not in enriched.columns:
+      enriched[col] = None
+
+  matched_count = 0
+  for idx, row in enriched.iterrows():
+    metric_row = None
+
+    if issn_col:
+      raw_issn = str(row.get(issn_col) or "")
+      for part in raw_issn.replace(",", " ").split():
+        cleaned = clean_issn(part)
+        if cleaned and cleaned in by_issn:
+          metric_row = by_issn[cleaned]
+          break
+
+    if metric_row is None and source_id_col:
+      sid = clean_source_id(row.get(source_id_col))
+      if sid and sid in by_source_id:
+        metric_row = by_source_id[sid]
+
+    if not metric_row:
+      continue
+
+    matched_count += 1
+    for col in target_cols:
+      val = metric_row.get(col)
+      current_val = enriched.at[idx, col]
+      is_empty = (
+          pd.isna(current_val)
+          or str(current_val).strip() in ["", "None", "nan", "N/A"]
+      )
+      if is_empty and val not in [None, ""]:
+        enriched.at[idx, col] = val
+
+  log_callback(
+      f"INFO: Enriched {matched_count}/{len(enriched)} publication rows with"
+      " journal metrics."
+  )
+  return enriched
+
+
+def download_and_sync_metrics(
+    source_url=None,
+    log_callback=print,
+    pub_files=None,
+    return_details=False,
+):
+  """ดึงข้อมูลเมตริกวารสารและซิงค์ตรงเข้า Supabase โดยรองรับรับรายชื่อไฟล์ต้นทางโดยตรง"""
   log_callback("INFO: Starting smart incremental metrics synchronization...")
+
+  result = {
+      "ok": False,
+      "synced_count": 0,
+      "new_issns_count": 0,
+      "metrics_map": {"by_issn": {}, "by_source_id": {}},
+  }
 
   config = load_config()
   api_key = config.get("api_key")
@@ -181,61 +340,46 @@ def download_and_sync_metrics(source_url=None, log_callback=print):
     log_callback(
         "ERROR: Please provide a valid Scopus API Key in config/settings.json"
     )
-    return False
+    return result if return_details else False
 
   if not supabase_url or not supabase_key:
     log_callback(
         "ERROR: Supabase URL or Key not found in config/settings.json"
     )
-    return False
+    return result if return_details else False
 
   try:
-    # 1. ค้นหาไฟล์บทความวิจัยล่าสุดเพื่อดึง ISSN
-    data_dir = str(get_base_dir() / "data")
-    search_dirs = [
-        os.path.join(data_dir, "periodic_pulls"),
-        os.path.join(data_dir, "processed"),
-    ]
+    # 1. ใช้ไฟล์ที่ Pipeline ส่งมาโดยตรงก่อน หากไม่มีจึงสแกนโฟลเดอร์ (รวมโฟลเดอร์ย่อยรายปี)
+    if pub_files:
+      candidate_files = list(pub_files)
+    else:
+      data_dir = str(get_base_dir() / "data")
+      search_dirs = [
+          os.path.join(data_dir, "periodic_pulls"),
+          os.path.join(data_dir, "processed"),
+      ]
+      candidate_files = []
+      for d in search_dirs:
+        if os.path.exists(d):
+          for root, _, files in os.walk(d):
+            for f in files:
+              if f.endswith(".xlsx") and not f.startswith("~$"):
+                candidate_files.append(os.path.join(root, f))
 
-    pub_files = []
-    for d in search_dirs:
-      if os.path.exists(d):
-        pub_files.extend(
-            [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".xlsx")]
-        )
+    file_issns, valid_files = _extract_issns_from_files(
+        candidate_files, log_callback=log_callback
+    )
 
-    if not pub_files:
+    if not valid_files:
       log_callback(
           "WARNING: No publication files found. Please run 'Run Sync Pipeline'"
           " first."
       )
-      return False
-
-    latest_pub = max(pub_files, key=os.path.getmtime)
-    df_pub = pd.read_excel(latest_pub)
-
-    df_pub.columns = [str(col).strip() for col in df_pub.columns]
-    issn_col = None
-    for col in df_pub.columns:
-      if col.lower() in ["issn", "prism:issn"]:
-        issn_col = col
-        break
-
-    if not issn_col:
-      log_callback("ERROR: Column 'ISSN' not found in publication file.")
-      return False
-
-    file_issns = set()
-    for val in df_pub[issn_col].dropna():
-      raw_str = str(val).strip()
-      for comma_part in raw_str.split(","):
-        for space_part in comma_part.split():
-          cleaned = clean_issn(space_part)
-          if cleaned:
-            file_issns.add(cleaned)
+      return result if return_details else False
 
     log_callback(
-        f"INFO: Found {len(file_issns)} unique clean ISSNs in publication files."
+        f"INFO: Found {len(file_issns)} unique clean ISSNs across"
+        f" {len(valid_files)} publication file(s)."
     )
 
     # 2. เชื่อมต่อ Supabase เช็ก ISSN ที่มีอยู่แล้ว
@@ -246,7 +390,7 @@ def download_and_sync_metrics(source_url=None, log_callback=print):
       response = supabase.table("journal_metrics").select("ISSN_clean").execute()
       if response.data:
         existing_issns = {
-            item["ISSN_clean"]
+            clean_issn(item["ISSN_clean"])
             for item in response.data
             if item.get("ISSN_clean")
         }
@@ -254,6 +398,7 @@ def download_and_sync_metrics(source_url=None, log_callback=print):
       log_callback(f"DEBUG: Could not fetch existing ISSNs: {e}")
 
     new_issns = file_issns - existing_issns
+    result["new_issns_count"] = len(new_issns)
     log_callback(
         f"INFO: Found {len(new_issns)} new ISSNs to fetch from Scopus API."
     )
@@ -263,7 +408,11 @@ def download_and_sync_metrics(source_url=None, log_callback=print):
           "SUCCESS: All journal metrics are already up to date! No new ISSNs to"
           " fetch."
       )
-      return True
+      result["ok"] = True
+      result["metrics_map"] = fetch_metrics_map(
+          supabase_url, supabase_key, log_callback=log_callback
+      )
+      return result if return_details else True
 
     headers = {"X-ELS-APIKey": api_key, "Accept": "application/json"}
     current_year = datetime.now().year
@@ -305,15 +454,10 @@ def download_and_sync_metrics(source_url=None, log_callback=print):
             entry.get("dc:title") or entry.get("prism:publicationName") or ""
         )
 
-        source_id = (
-            str(entry.get("dc:identifier", ""))
-            .replace("SCOPUS_ID:", "")
-            .strip()
+        source_id = clean_source_id(
+            entry.get("dc:identifier") or entry.get("source-id") or ""
         )
-        if not source_id:
-          source_id = str(entry.get("source-id") or "").strip()
 
-        # ใช้ฟังก์ชันแกะ CiteScore และ Percentile ตัวใหม่ที่แม่นยำ
         publisher, citescore_val, percentile, subject_areas, ranks_list = (
             parse_scopus_entry(entry)
         )
@@ -350,7 +494,6 @@ def download_and_sync_metrics(source_url=None, log_callback=print):
         continue
 
     if records:
-      # ป้องกันข้อมูลซ้ำด้วย Source ID
       seen_source_ids = set()
       unique_records = []
       for rec in records:
@@ -372,17 +515,22 @@ def download_and_sync_metrics(source_url=None, log_callback=print):
             .execute()
         )
 
+      result["synced_count"] = len(unique_records)
       log_callback(
           "SUCCESS: New journal metrics successfully synced with full details!"
       )
-      return True
     else:
       log_callback("INFO: No new records fetched.")
-      return True
+
+    result["ok"] = True
+    result["metrics_map"] = fetch_metrics_map(
+        supabase_url, supabase_key, log_callback=log_callback
+    )
+    return result if return_details else True
 
   except Exception as e:
     log_callback(f"ERROR: Exception during incremental sync: {e}")
-    return False
+    return result if return_details else False
 
 
 if __name__ == "__main__":
