@@ -108,10 +108,10 @@ def run_full_pipeline(log_callback=print):
                     split_filename = f"scopus_split_cumulative_{year}.xlsx"
                     split_path = os.path.join(sub_dir_s, split_filename)
 
-                    # Smart Append สำหรับ Split Cumulative (คง Timestamp เก่าด้วย keep='first')
+                    # Smart Append: ให้แถวที่เพิ่ง enrich/map อยู่ก่อน เพื่อคงค่า Metric ล่าสุดเมื่อ deduplicate
                     if os.path.exists(split_path):
                         df_old_split = pd.read_excel(split_path)
-                        group_combined = pd.concat([df_old_split, group_df], ignore_index=True)
+                        group_combined = pd.concat([group_df, df_old_split], ignore_index=True)
                     else:
                         group_combined = group_df
 
